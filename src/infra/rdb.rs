@@ -408,20 +408,47 @@ impl RdbConfigTrait for RdbConfig {
 
 #[cfg(not(any(feature = "mysql", feature = "postgres")))]
 pub async fn new_rdb_pool(config: &RdbConfig, init_schema: Option<&String>) -> Result<RdbPool> {
+    new_sqlite_pool(config, init_schema, sqlite_wal_enabled()).await
+}
+
+/// WAL unless `SQLITE_DISABLE_WAL` is set: DELETE journal mode keeps writes of one
+/// process visible to another (a test process and a worker process).
+#[cfg(not(any(feature = "mysql", feature = "postgres")))]
+fn sqlite_wal_enabled() -> bool {
+    std::env::var("SQLITE_DISABLE_WAL")
+        .map(|v| !(v == "1" || v.eq_ignore_ascii_case("true")))
+        .unwrap_or(true)
+}
+
+#[cfg(not(any(feature = "mysql", feature = "postgres")))]
+async fn new_sqlite_pool(
+    config: &RdbConfig,
+    init_schema: Option<&String>,
+    use_wal: bool,
+) -> Result<RdbPool> {
     use anyhow::anyhow;
     use sqlx::{
         Sqlite,
         migrate::MigrateDatabase,
-        sqlite::{SqliteConnectOptions, SqlitePoolOptions},
+        sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
     };
     tracing::debug!("new sqlite pool: {}", config.rdb_url());
     // create db file if not exists
     if !Sqlite::database_exists(&config.rdb_url()).await? {
         Sqlite::create_database(&config.rdb_url()).await?;
     }
+    let (journal_mode, synchronous) = if use_wal {
+        (SqliteJournalMode::Wal, SqliteSynchronous::Normal)
+    } else {
+        tracing::info!("SQLite WAL disabled (SQLITE_DISABLE_WAL=1)");
+        (SqliteJournalMode::Delete, SqliteSynchronous::Full)
+    };
+    // Per-connection settings: a PRAGMA run on the pool would reach only one connection.
     let options = SqliteConnectOptions::from_url(&url::Url::parse(&config.rdb_url())?)?
         .log_statements(LevelFilter::Trace)
-        .log_slow_statements(LevelFilter::Warn, Duration::from_secs(1)); // TODO set from config
+        .log_slow_statements(LevelFilter::Warn, Duration::from_secs(1)) // TODO set from config
+        .journal_mode(journal_mode)
+        .synchronous(synchronous);
 
     let pr = SqlitePoolOptions::new()
         .max_connections(config.max_connections())
@@ -440,28 +467,6 @@ pub async fn new_rdb_pool(config: &RdbConfig, init_schema: Option<&String>) -> R
 
 #[cfg(not(any(feature = "mysql", feature = "postgres")))]
 async fn setup_sqlite(p: &RdbPool, init_schema: Option<&String>) -> Result<()> {
-    // Use DELETE journal mode for tests to ensure cross-process visibility
-    // WAL mode can cause issues when test process writes data that worker process needs to read
-    let use_wal = std::env::var("SQLITE_DISABLE_WAL")
-        .map(|v| v != "1" && v.to_lowercase() != "true")
-        .unwrap_or(true);
-
-    if use_wal {
-        sqlx::query::<Rdb>("PRAGMA journal_mode = WAL;")
-            .execute(p)
-            .await?;
-        sqlx::query::<Rdb>("PRAGMA synchronous = NORMAL;")
-            .execute(p)
-            .await?;
-    } else {
-        tracing::info!("SQLite WAL disabled (SQLITE_DISABLE_WAL=1)");
-        sqlx::query::<Rdb>("PRAGMA journal_mode = DELETE;")
-            .execute(p)
-            .await?;
-        sqlx::query::<Rdb>("PRAGMA synchronous = FULL;")
-            .execute(p)
-            .await?;
-    }
     sqlx::query::<Rdb>("PRAGMA auto_vacuum = incremental")
         .execute(p)
         .await?;
@@ -604,6 +609,54 @@ pub mod test {
             .map_err(|e| anyhow!("db error: {:?}", e));
         assert!(rows.is_ok());
     }
+
+    #[cfg(not(any(feature = "mysql", feature = "postgres")))]
+    #[sqlx::test]
+    pub async fn every_pooled_sqlite_connection_gets_the_journal_settings() {
+        use super::RdbConfig;
+        use crate::infra::test::remove_sqlite_database_files;
+
+        // (use_wal, journal_mode, synchronous: 1 = NORMAL, 2 = FULL)
+        for (use_wal, journal_mode, synchronous) in [(true, "wal", 1_i64), (false, "delete", 2)] {
+            let path = std::env::temp_dir().join(format!(
+                "infra-utils-journal-{}-{use_wal}.sqlite3",
+                std::process::id()
+            ));
+            remove_sqlite_database_files(&path).unwrap();
+            let config = RdbConfig::new(
+                "".to_string(),
+                "".to_string(),
+                "".to_string(),
+                "".to_string(),
+                path.to_string_lossy().to_string(),
+                4,
+            );
+            let pool = super::new_sqlite_pool(&config, None, use_wal)
+                .await
+                .unwrap();
+            // Held together so that each one is a distinct pooled connection.
+            let mut connections = Vec::new();
+            for _ in 0..3 {
+                connections.push(pool.acquire().await.unwrap());
+            }
+            for connection in connections.iter_mut() {
+                let (mode,): (String,) = sqlx::query_as("PRAGMA journal_mode")
+                    .fetch_one(&mut **connection)
+                    .await
+                    .unwrap();
+                let (sync,): (i64,) = sqlx::query_as("PRAGMA synchronous")
+                    .fetch_one(&mut **connection)
+                    .await
+                    .unwrap();
+                assert_eq!(mode, journal_mode, "use_wal={use_wal}");
+                assert_eq!(sync, synchronous, "use_wal={use_wal}");
+            }
+            drop(connections);
+            pool.close().await;
+            remove_sqlite_database_files(&path).unwrap();
+        }
+    }
+
     #[cfg(feature = "mysql")]
     #[sqlx::test]
     pub async fn test_mysql() {

@@ -196,7 +196,7 @@ pub mod test {
     }
 
     #[cfg(not(any(feature = "mysql", feature = "postgres")))]
-    fn remove_sqlite_database_files(db_path: &std::path::Path) -> Result<()> {
+    pub(crate) fn remove_sqlite_database_files(db_path: &std::path::Path) -> Result<()> {
         let mut paths = vec![db_path.to_path_buf()];
         for suffix in ["wal", "shm"] {
             paths.push(std::path::PathBuf::from(format!(
